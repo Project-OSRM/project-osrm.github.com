@@ -76,6 +76,28 @@
     input:focus {
       border-color: var(--accent);
     }
+    .options {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    label.option {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin: 0;
+      color: var(--panel-fg);
+      cursor: pointer;
+    }
+    label.option input {
+      width: auto;
+      margin: 0;
+      accent-color: var(--accent);
+    }
+    label.option:has(input:disabled) {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
     .row {
       display: flex;
       gap: 8px;
@@ -105,6 +127,7 @@
       font-size: 13px;
       color: var(--panel-muted);
       min-height: 1.2em;
+      flex-shrink: 0;
     }
     #points {
       display: flex;
@@ -161,6 +184,12 @@
     .marker[data-route-order] {
       background: #22c55e;
     }
+    .marker[data-blocked] {
+      background: var(--danger);
+    }
+    .point.blocked {
+      border-color: var(--danger);
+    }
     .note {
       padding: 10px 12px;
       border-radius: 10px;
@@ -186,6 +215,17 @@
         <input id="server-url" type="text" value="https://router.project-osrm.org" />
       </div>
 
+      <div class="options">
+        <label class="option" title="continue_straight=true: arrive at and leave each stop in the same direction">
+          <input id="continue-straight" type="checkbox" />
+          No U-turns at stops
+        </label>
+        <label class="option" title="skip_unreachable=true: leave out stops that cannot be visited without a U-turn">
+          <input id="skip-unreachable" type="checkbox" disabled />
+          Skip unreachable stops
+        </label>
+      </div>
+
       <div class="row">
         <button id="clear" class="secondary" type="button">Clear all</button>
         <button id="refresh" type="button">Recompute trip</button>
@@ -194,7 +234,9 @@
       <div class="note">
         Max 25 locations. This page calls the Trip HTTP API directly on <code>osrm-routed</code>.
         If the API is on another origin, enable CORS on <code>osrm-routed</code> or proxy it from
-        the same origin as this page.
+        the same origin as this page. The no U-turn options need a server that supports
+        <code>continue_straight</code> for trips
+        (<a href="https://github.com/Project-OSRM/osrm-backend/pull/7861" style="color: inherit">osrm-backend #7861</a>).
       </div>
 
       <div id="status">Add at least three points to compute a trip.</div>
@@ -226,6 +268,8 @@
 
     const elements = {
       serverUrl: document.getElementById('server-url'),
+      continueStraight: document.getElementById('continue-straight'),
+      skipUnreachable: document.getElementById('skip-unreachable'),
       status: document.getElementById('status'),
       points: document.getElementById('points'),
       clear: document.getElementById('clear'),
@@ -241,7 +285,10 @@
       }
       const encoded = state.points.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
       const server = getServerUrl();
-      const hash = `#points=${encoded}&server=${encodeURIComponent(server)}`;
+      let hash = `#points=${encoded}&server=${encodeURIComponent(server)}`;
+      for (const [name, value] of tripOptions()) {
+        hash += `&${name}=${value}`;
+      }
       history.replaceState(null, '', hash);
     }
 
@@ -263,7 +310,25 @@
       if (parsed.some((p) => Number.isNaN(p.lng) || Number.isNaN(p.lat))) {
         return null;
       }
-      return { points: parsed, server: serverParam ? decodeURIComponent(serverParam) : null };
+      return {
+        points: parsed,
+        server: serverParam ? decodeURIComponent(serverParam) : null,
+        continueStraight: params.get('continue_straight') === 'true',
+        skipUnreachable: params.get('skip_unreachable') === 'true',
+      };
+    }
+
+    // Only options that are switched on are sent: servers without support for them
+    // reject the whole query, and skip_unreachable is invalid without continue_straight.
+    function tripOptions() {
+      const options = [];
+      if (elements.continueStraight.checked) {
+        options.push(['continue_straight', 'true']);
+        if (elements.skipUnreachable.checked) {
+          options.push(['skip_unreachable', 'true']);
+        }
+      }
+      return options;
     }
 
     function setStatus(message) {
@@ -273,10 +338,16 @@
     function updateButtons() {
       elements.clear.disabled = state.points.length === 0;
       elements.refresh.disabled = state.points.length < 3;
+      elements.skipUnreachable.disabled = !elements.continueStraight.checked;
     }
 
     function pointLabel(point, index) {
-      const routeOrder = typeof point.tripOrder === 'number' ? `Trip #${point.tripOrder + 1}` : 'Waiting for trip';
+      let routeOrder = 'Waiting for trip';
+      if (point.blocked) {
+        routeOrder = 'Unreachable without a U-turn';
+      } else if (typeof point.tripOrder === 'number') {
+        routeOrder = `Trip #${point.tripOrder + 1}`;
+      }
       return {
         title: `Point ${index + 1}`,
         coords: `${point.lng.toFixed(6)}, ${point.lat.toFixed(6)}`,
@@ -305,6 +376,7 @@
         point.lng = lngLat.lng;
         point.lat = lngLat.lat;
         point.tripOrder = undefined;
+        point.blocked = false;
         syncUI();
         scheduleTrip();
       });
@@ -314,8 +386,10 @@
     }
 
     function clearRoute() {
+      // Ignore responses that are still in flight for the route being cleared.
+      state.tripRequestId++;
       state.routeData = null;
-      if (map.isStyleLoaded() && map.getSource('trip-route')) {
+      if (map.getSource('trip-route')) {
         map.getSource('trip-route').setData({
           type: 'FeatureCollection',
           features: [],
@@ -323,7 +397,28 @@
       }
       state.points.forEach((point) => {
         point.tripOrder = undefined;
+        point.blocked = false;
       });
+    }
+
+    // Returns the 1-based numbers of the stops the server reported as blocked.
+    function markBlockedStops(result) {
+      const indices = Array.isArray(result.blocked_stop_indices) ? result.blocked_stop_indices : [];
+      const blocked = indices.filter((index) => state.points[index]);
+      blocked.forEach((index) => {
+        state.points[index].blocked = true;
+      });
+      return blocked.map((index) => index + 1);
+    }
+
+    function tripErrorMessage(result, httpStatus, blocked) {
+      if (blocked.length > 0) {
+        return `no trip without U-turns, unreachable: point ${blocked.join(', ')}.`;
+      }
+      if (result.code === 'InvalidQuery' && elements.continueStraight.checked) {
+        return 'the server rejected the query. It may not support trips without U-turns yet.';
+      }
+      return result.message || result.code || `HTTP ${httpStatus}`;
     }
 
     function ensureRouteLayer() {
@@ -457,16 +552,19 @@
       elements.points.innerHTML = '';
       state.points.forEach((point, index) => {
         const labels = pointLabel(point, index);
-        point.element.textContent = String(typeof point.tripOrder === 'number' ? point.tripOrder + 1 : index + 1);
+        point.element.textContent = point.blocked
+          ? '✕'
+          : String(typeof point.tripOrder === 'number' ? point.tripOrder + 1 : index + 1);
         if (typeof point.tripOrder === 'number') {
           point.element.setAttribute('data-route-order', String(point.tripOrder + 1));
         } else {
           point.element.removeAttribute('data-route-order');
         }
+        point.element.toggleAttribute('data-blocked', Boolean(point.blocked));
         point.marker.setLngLat([point.lng, point.lat]);
 
         const row = document.createElement('div');
-        row.className = 'point';
+        row.className = point.blocked ? 'point blocked' : 'point';
 
         const indexEl = document.createElement('div');
         indexEl.className = 'index';
@@ -518,10 +616,12 @@
 
       const [point] = state.points.splice(index, 1);
       point.marker.remove();
+      if (state.points.length < 3) {
+        clearRoute();
+      }
       syncUI();
 
       if (state.points.length < 3) {
-        clearRoute();
         setStatus('Add at least three points to compute a trip.');
         return;
       }
@@ -557,6 +657,9 @@
       url.searchParams.set('geometries', 'geojson');
       url.searchParams.set('overview', 'full');
       url.searchParams.set('steps', 'false');
+      for (const [name, value] of tripOptions()) {
+        url.searchParams.set(name, value);
+      }
       return url;
     }
 
@@ -573,15 +676,17 @@
 
       try {
         const response = await fetch(url, { headers: { Accept: 'application/json' } });
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        const result = await response.json();
+        // osrm-routed describes errors in a JSON body, a proxy in front of it may not.
+        const result = await response.json().catch(() => ({}));
         if (requestId !== state.tripRequestId) {
           return;
         }
-        if (result.code !== 'Ok') {
-          throw new Error(result.message || result.code || 'Trip request failed');
+        if (!response.ok || result.code !== 'Ok') {
+          clearRoute();
+          const blocked = markBlockedStops(result);
+          syncUI();
+          setStatus(`Trip error: ${tripErrorMessage(result, response.status, blocked)}`);
+          return;
         }
 
         ensureRouteLayer();
@@ -591,18 +696,28 @@
         const waypoints = Array.isArray(result.waypoints) ? result.waypoints : [];
         state.points.forEach((point) => {
           point.tripOrder = undefined;
+          point.blocked = false;
         });
+        const skipped = markBlockedStops(result);
         waypoints.forEach((waypoint, index) => {
-          if (state.points[index]) {
+          // Skipped stops have a null waypoint.
+          if (waypoint && state.points[index]) {
             state.points[index].tripOrder = waypoint.waypoint_index;
           }
         });
 
         syncUI();
         fitRouteIfNeeded();
-        setStatus(`Trip computed for ${state.points.length} locations.`);
+        const visited = state.points.length - skipped.length;
+        setStatus(skipped.length > 0
+          ? `Trip computed for ${visited} of ${state.points.length} locations. Skipped: point ${skipped.join(', ')}.`
+          : `Trip computed for ${visited} locations.`);
       } catch (error) {
+        if (requestId !== state.tripRequestId) {
+          return;
+        }
         clearRoute();
+        syncUI();
         setStatus(`Trip error: ${error.message}`);
       }
     }
@@ -613,12 +728,23 @@
       scheduleTrip();
     });
 
+    for (const option of [elements.continueStraight, elements.skipUnreachable]) {
+      option.addEventListener('change', () => {
+        syncUI();
+        scheduleTrip();
+      });
+    }
+
     function restoreFromHash() {
       const shared = decodeShareHash();
 
       // Hash overrides the HTML default
       if (shared && shared.server) {
         elements.serverUrl.value = shared.server;
+      }
+      if (shared) {
+        elements.continueStraight.checked = shared.continueStraight;
+        elements.skipUnreachable.checked = shared.skipUnreachable;
       }
 
       if (!shared || shared.points.length === 0) {
